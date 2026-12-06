@@ -251,6 +251,8 @@ h1{font:600 clamp(32px,4.4vw,50px)/1.05 Fredoka,sans-serif;letter-spacing:-.02em
   <p class="small">Get one free: open <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a>, sign in, press <b>Create API key</b>, copy it, paste it here. It is saved only in this browser and sent only to Google.</p>
   <label class="fld">Models to try, in order (one per line)<textarea id="models" rows="5" spellcheck="false"></textarea></label>
   <p class="small">When one model reaches Google's free limit, the next one takes over automatically, and the tutor waits and retries if all are busy.</p>
+  <label class="fld">Backup: Groq API key (optional, free)<input id="gkey" type="password" autocomplete="off" spellcheck="false" placeholder="Paste your Groq key (starts with gsk_…)"></label>
+  <p class="small">When Gemini's free limit is busy, the tutor switches to Groq by itself and keeps going. Get a free key at <a href="https://console.groq.com/keys" target="_blank" rel="noopener">console.groq.com/keys</a>. Groq answers text questions only; photos and PDFs still use Gemini.</p>
   <p class="small warn">Google's free tier may use and human-review what you send to improve its products. Don't send personal information.</p>
   <div class="cbar"><button class="go alt" id="testKey" type="button">Test key</button><button class="go" id="saveSet" type="button">Save</button></div>
   <label class="fld">Ready link for someone else<input id="setupLink" readonly placeholder="Press Copy ready link"></label>
@@ -410,7 +412,7 @@ const langOf=c=>LANG.find(l=>l[0]===c)||LANG[0];
 function langRule(c){ if(c==='ar-EG')return 'Speak and write in Egyptian Arabic (Masri dialect, Arabic script). Keep technical terms, variable names, units and all math in English/Latin notation.'; if(c==='ar')return 'Speak and write in Modern Standard Arabic (Arabic script). Keep math in standard Latin notation.'; return `Speak and write in ${langOf(c)[1]}. Keep math in standard notation.` }
 
 const lvOf=g=>g<=6?'primary':g<=9?'middle':'secondary';
-const S={key:st.get('sbs.key',''),models:st.get('sbs.models',null),grade:+st.get('sbs.grade',8)||8,curr:st.get('sbs.curr','Egyptian national (Languages)'),tutor:st.get('sbs.tutor','nour'),mode:st.get('sbs.mode','topic'),lang:st.get('sbs.lang','en'),voice:st.get('sbs.voice',true)!==false,checks:st.get('sbs.checks',true)!==false,rate:+st.get('sbs.rate',1)||1,paused:false};
+const S={key:st.get('sbs.key',''),gkey:st.get('sbs.gkey',''),models:st.get('sbs.models',null),grade:+st.get('sbs.grade',8)||8,curr:st.get('sbs.curr','Egyptian national (Languages)'),tutor:st.get('sbs.tutor','nour'),mode:st.get('sbs.mode','topic'),lang:st.get('sbs.lang','en'),voice:st.get('sbs.voice',true)!==false,checks:st.get('sbs.checks',true)!==false,rate:+st.get('sbs.rate',1)||1,paused:false};
 if(!TUT.some(t=>t.id===S.tutor))S.tutor='nour'; if(!MODES[S.mode])S.mode='topic'; if(!LANG.some(l=>l[0]===S.lang))S.lang='en'; if(![0.8,1,1.25,1.5].includes(S.rate))S.rate=1;
 let sndDrawn=false, sndOn=true, lineN=0, lastVoiceMsg='';
 let L=null, att=[], G=0, cur=null, playing=false, sample=null, tts=null, dict=null, imgOK=false, capsReady=false, pendNote='', bub=null, penEl=null, lastState='Ready', gid=0, lastText='';
@@ -1008,10 +1010,32 @@ async function streamOnce(model,sys,contents,onText,signal){
  if(!text&&/SAFETY|PROHIBITED|BLOCK/i.test(reason))throw {code:'blocked',model};
  return {text,truncated:reason==='MAX_TOKENS',model} }
 async function waitSec(n,gen,signal,label){ for(let t=Math.ceil(n);t>0;t--){ if(gen!==G||(signal&&signal.aborted))throw {code:'aborted'}; setState(`${label} ${t}s`,true); await sleep(1000) } }
-async function askGemini(sys,contents,onText,signal,gen){ let last=null;
+
+/* ---------- Backup provider: Groq (OpenAI-compatible streaming) ---------- */
+const BACKUP_MODELS=['llama-3.3-70b-versatile','llama-3.1-8b-instant'];
+async function streamGroq(model,sys,contents,onText,signal){
+ const msgs=[{role:'system',content:sys}]; for(const c of contents){ const t=(c.parts||[]).map(x=>x.text||'').join('\n').trim(); if(t)msgs.push({role:c.role==='model'?'assistant':'user',content:t}) }
+ let res; try{ res=await fetch('https://api.groq.com/openai/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+S.gkey},body:JSON.stringify({model,messages:msgs,stream:true,max_tokens:8000,temperature:0.6}),signal}) }
+ catch(e){ if(signal&&signal.aborted)throw {code:'aborted'}; throw {code:'network',message:String(e&&e.message||e),model} }
+ if(!res.ok){ let j=null; try{j=await res.json()}catch{} const msg=(j&&j.error&&j.error.message)||res.statusText||'', st=res.status;
+  throw {code:st===429?'rate_limited':st===401||st===403?'auth':st===404?'no_model':st>=500?'server':'bad_request',status:st,message:msg,retry:parseFloat(res.headers.get('retry-after'))||0,model,backup:true} }
+ const rd=res.body.getReader(), dec=new TextDecoder(); let buf='', text='', reason='';
+ for(;;){ let r; try{ r=await rd.read() }catch(e){ if(signal&&signal.aborted)throw {code:'aborted',partial:text}; throw {code:'network',message:'The connection dropped.',partial:text,model} } if(r.done)break; buf+=dec.decode(r.value,{stream:true});
+  let k; while((k=buf.indexOf('\n'))>=0){ const line=buf.slice(0,k).trim(); buf=buf.slice(k+1); if(!line.startsWith('data:'))continue; const d=line.slice(5).trim(); if(!d||d==='[DONE]')continue; let j; try{ j=JSON.parse(d) }catch{ continue }
+   const c=j.choices&&j.choices[0]; if(c&&c.delta&&typeof c.delta.content==='string'){ text+=c.delta.content; onText(text) } if(c&&c.finish_reason)reason=c.finish_reason } }
+ return {text,truncated:reason==='length',model:'Groq '+model} }
+async function askBackup(sys,contents,onText,signal){ let last=null;
+ for(const m of BACKUP_MODELS){ if(signal&&signal.aborted)throw {code:'aborted'};
+  try{ return await streamGroq(m,sys,contents,onText,signal) }catch(e){ last=e; if(e.code==='aborted'||e.partial||e.code==='auth')throw e } }
+ throw last||{code:'server'} }
+const hasImg=contents=>contents.some(c=>(c.parts||[]).some(p=>p.inline_data));
+async function askGemini(sys,contents,onText,signal,gen){ let last=null; let triedBackup=false;
+ if(!S.key&&S.gkey&&!hasImg(contents))return await askBackup(sys,contents,onText,signal);
  for(let round=0;round<4;round++){ for(const m of modelChain()){ if(signal&&signal.aborted)throw {code:'aborted'};
    try{ return await streamOnce(m,sys,contents,onText,signal) }catch(e){ last=e; if(e.code==='aborted'||e.code==='auth'||e.code==='blocked'||e.partial)throw e; if(e.code==='no_model')deadModels.add(m) } }
-  if(last&&(last.code==='rate_limited'||last.code==='server'||last.code==='network')){ if(round===0&&gen===G&&last.code==='rate_limited')chatAdd('sys','Gemini’s free limit is busy on every model right now. Waiting, then trying again automatically.'); await waitSec(Math.min(65,Math.max(8,last.retry||15*(round+1))),gen,signal,last.code==='rate_limited'?'Free limit reached. Retrying in':'Gemini is busy. Retrying in') } else break }
+  if(last&&(last.code==='rate_limited'||last.code==='server'||last.code==='network')){
+   if(S.gkey&&!hasImg(contents)){ try{ if(round===0&&gen===G&&!triedBackup){ chatAdd('sys','Gemini is busy, so I switched to the backup (Groq).'); triedBackup=true } return await askBackup(sys,contents,onText,signal) }catch(be){ if(be&&(be.code==='aborted'||be.partial))throw be } }
+   if(round===0&&gen===G&&last.code==='rate_limited')chatAdd('sys','Gemini’s free limit is busy on every model right now. Waiting, then trying again automatically.'); await waitSec(Math.min(65,Math.max(8,last.retry||15*(round+1))),gen,signal,last.code==='rate_limited'?'Free limit reached. Retrying in':'Gemini is busy. Retrying in') } else break }
  throw last||{code:'server'} }
 function errText(e){ const c=e&&e.code;
  if(c==='auth')return 'Google refused the Gemini key. Open Settings, paste a valid key, and try again.';
@@ -1022,7 +1046,7 @@ function errText(e){ const c=e&&e.code;
  return 'Gemini had a problem'+(e&&e.message?': '+e.message:'.')+' Try again.' }
 async function generate(files){
  const gen=G; Q.reset(gen);
- if(!S.key){ L.msgs.pop(); chatAdd('sys','Add your free Gemini key in Settings, then send again.'); $('#lin').value=lastText||''; openSettings('Add your free Gemini key to start live lessons.'); return }
+ if(!S.key&&!S.gkey){ L.msgs.pop(); chatAdd('sys','Add your free Gemini key in Settings, then send again.'); $('#lin').value=lastText||''; openSettings('Add your free Gemini key to start live lessons.'); return }
  const ac=new AbortController(), me={gen,ac,raw:'',closed:false}; cur=me;
  setState(`${tutorOf(L.tutor).name} is planning the board…`,true); caption('');
  play(gen); const P=mkParser(gen);
@@ -1073,7 +1097,7 @@ function flash(t){ if(!$('#lesson').hidden&&L)chatAdd('sys',t); else $('#hnote')
 const IC={pause:'<svg viewBox="0 0 24 24"><path d="M8 5v14M16 5v14"/></svg>',play:'<svg viewBox="0 0 24 24"><path d="M7 5l12 7-12 7z"/></svg>'};
 function updCk(){ const c=$('#ckc'); if(!c)return; c.textContent=L&&L.ckAll&&L.ckAll.n?`✓ ${L.ckAll.got}/${L.ckAll.n}`:'' }
 function updCtl(){ const kb=$('#ckb'); if(kb){ const on=L?L.checks:S.checks; kb.textContent=on?'Checks on':'Checks off'; kb.setAttribute('aria-pressed',String(!!on)) } $('#pp').innerHTML=(S.paused?IC.play+'Play':IC.pause+'Pause'); $('#spd').textContent=`${S.rate}×`; const vo=$('#vo'); vo.hidden=!!(tts&&sndDrawn); const can=!!tts||(!!WS&&!ttsBlocked); vo.textContent=!can?'No voice here':S.voice?'Voice on':'Voice off'; vo.setAttribute('aria-pressed',String(can&&S.voice)) }
-function updCaps(){ $$('.mic').forEach(b=>b.hidden=!dict); updCtl(); $('#hnote').textContent=S.key?'':'Add your free Gemini key in Settings (the gear button) to start live lessons. The demos work without one.' }
+function updCaps(){ $$('.mic').forEach(b=>b.hidden=!dict); updCtl(); $('#hnote').textContent=(S.key||S.gkey)?'':'Add your free Gemini key in Settings (the gear button) to start live lessons. The demos work without one.' }
 function grow(el){ el.style.height='auto'; el.style.height=Math.min(el.scrollHeight,el.id==='lin'?130:220)+'px' }
 
 function save(){ if(!L||!L.steps.length||(L.demo&&L.msgs.length<=2))return;
@@ -1171,18 +1195,18 @@ if(dict){ dict.onPartial(({text})=>{dic.part=text||'';dicShow()}); dict.onFinal(
 capsReady=true; imgOK=true;
 
 /* ---------- settings ---------- */
-(()=>{ const m=location.hash.match(/(?:^#|&)k=([^&]+)/); if(!m)return; let k=''; try{ k=decodeURIComponent(m[1]).trim() }catch{} if(/^[\w-]{20,}$/.test(k)){ S.key=k; st.set('sbs.key',k) } try{ history.replaceState(null,'',location.pathname+location.search) }catch{ try{ location.hash='' }catch{} } })();
-function openSettings(why){ $('#setWhy').textContent=why||''; $('#key').value=S.key||''; $('#models').value=(Array.isArray(S.models)&&S.models.length?S.models:DEFAULT_MODELS).join('\n'); $('#setMsg').textContent=''; $('#set').hidden=false; setTimeout(()=>$('#key').focus(),50) }
-function readSettings(){ S.key=$('#key').value.trim(); const ms=$('#models').value.split(/[\s,]+/).map(x=>x.trim()).filter(x=>/^[\w.\-]+$/.test(x)); S.models=ms.length?ms:null; deadModels.clear() }
+(()=>{ const g=location.hash.match(/(?:^#|&)g=([^&]+)/); if(g){ let gk=''; try{ gk=decodeURIComponent(g[1]).trim() }catch{} if(/^[\w.\-]{20,}$/.test(gk)){ S.gkey=gk; st.set('sbs.gkey',gk) } } const m=location.hash.match(/(?:^#|&)k=([^&]+)/); if(!m){ if(g){ try{ history.replaceState(null,'',location.pathname+location.search) }catch{} } return } let k=''; try{ k=decodeURIComponent(m[1]).trim() }catch{} if(/^[\w.\-]{20,}$/.test(k)){ S.key=k; st.set('sbs.key',k) } try{ history.replaceState(null,'',location.pathname+location.search) }catch{ try{ location.hash='' }catch{} } })();
+function openSettings(why){ $('#setWhy').textContent=why||''; $('#key').value=S.key||''; $('#gkey').value=S.gkey||''; $('#models').value=(Array.isArray(S.models)&&S.models.length?S.models:DEFAULT_MODELS).join('\n'); $('#setMsg').textContent=''; $('#set').hidden=false; setTimeout(()=>$('#key').focus(),50) }
+function readSettings(){ S.key=$('#key').value.trim(); S.gkey=$('#gkey').value.trim(); const ms=$('#models').value.split(/[\s,]+/).map(x=>x.trim()).filter(x=>/^[\w.\-]+$/.test(x)); S.models=ms.length?ms:null; deadModels.clear() }
 $$('.gear').forEach(b=>b.onclick=()=>openSettings(''));
 $('#closeSet').onclick=()=>{ $('#set').hidden=true };
 $('#set').addEventListener('click',e=>{ if(e.target.id==='set')$('#set').hidden=true });
 addEventListener('keydown',e=>{ if(e.key==='Escape'&&!$('#set').hidden){ $('#set').hidden=true } });
-$('#saveSet').onclick=()=>{ readSettings(); st.set('sbs.key',S.key); st.set('sbs.models',S.models); $('#set').hidden=true; updCaps() };
+$('#saveSet').onclick=()=>{ readSettings(); st.set('sbs.key',S.key); st.set('sbs.gkey',S.gkey); st.set('sbs.models',S.models); $('#set').hidden=true; updCaps() };
 $('#shareKey').onclick=async()=>{ readSettings(); const m=$('#setMsg'), f=$('#setupLink'); if(!S.key){ m.textContent='Paste and save your key first.'; return } if(location.protocol==='file:'){ m.textContent='Put the page online first (for example with Netlify Drop), open it from there, then copy the ready link.'; return }
- const link=location.origin+location.pathname+'#k='+encodeURIComponent(S.key); f.value=link; st.set('sbs.key',S.key);
+ const link=location.origin+location.pathname+'#k='+encodeURIComponent(S.key)+(S.gkey?'&g='+encodeURIComponent(S.gkey):''); f.value=link; st.set('sbs.key',S.key); st.set('sbs.gkey',S.gkey);
  try{ await navigator.clipboard.writeText(link); m.textContent='Ready link copied. Send it to your brother.' }catch{ f.select(); m.textContent='Select the link above and copy it.' } };
-$('#testKey').onclick=async()=>{ readSettings(); const m=$('#setMsg'); if(!S.key){ m.textContent='Paste a key first.'; return } m.textContent='Testing…'; const ac=new AbortController(), t=setTimeout(()=>ac.abort(),30000);
+$('#testKey').onclick=async()=>{ readSettings(); const m=$('#setMsg'); if(!S.key&&!S.gkey){ m.textContent='Paste a key first.'; return } m.textContent='Testing…'; const ac=new AbortController(), t=setTimeout(()=>ac.abort(),30000);
  try{ const r=await askGemini('Reply with the single word OK.',[{role:'user',parts:[{text:'Say OK'}]}],()=>{},ac.signal,G); m.textContent=`It works: ${r.model} answered. Press Save.` }catch(e){ m.textContent=e&&e.code==='aborted'?'No answer after 30 seconds. Check the internet connection.':errText(e) } finally{ clearTimeout(t) } };
 
 
